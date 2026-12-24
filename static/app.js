@@ -26,6 +26,8 @@ async function carregar() {
   try { S = await api("GET", "estado"); } 
   catch (e) { if (e.status === 401) S = null; else { if (S) return dizer(e.message); app.innerHTML = `<div class="topo"><h1>Tamo Junto</h1><p>${esc(e.message)}</p><br><button class="btn" data-a="recarregar">Tentar de novo</button></div>`; return; } }
   desenhar();
+  let viu = true; try { viu = !S || localStorage.getItem(chaveGuia()); } catch {}
+  if (!viu && !janela.open) return guia();
   const minha = S?.prendas.find(p => p.pessoa === S.eu.id); let vista = null;
   try { vista = localStorage.getItem("prenda"); } catch {}
   if (minha && vista !== minha.id + minha.texto && !janela.open) mostrarPrenda(minha);
@@ -118,7 +120,7 @@ function telaTurma() {
   <div class="sec"><h2>Prendas do sorteio</h2><p class="suave">Qualquer pessoa da turma pode mexer na lista.</p>${S.opcoes.map(o => `<div class="linha"><div>${esc(o.texto)}</div><button class="link perigo" data-a="tiraropcao" data-v="${o.id}" aria-label="Tirar ${esc(o.texto)}">Tirar</button></div>`).join("")}
   <form data-f="opcoes" style="margin-top:16px"><label>Nova prenda<input name="texto" required minlength="3" maxlength="80" autocomplete="off"></label><p class="erro" role="alert"></p><button class="btn claro">Adicionar prenda</button></form></div>${conta()}`;
 }
-const conta = () => `<div class="sec"><h2>Sua conta</h2><p class="suave">Usuário: ${esc(S.eu.usuario)}</p><button class="link" data-a="sair">Sair da conta</button><br>
+const conta = () => `<div class="sec"><h2>Sua conta</h2><p class="suave">Usuário: ${esc(S.eu.usuario)}</p><button class="link" data-a="guia" data-v="0">Como funciona</button><br><button class="link" data-a="sair">Sair da conta</button><br>
   ${S.eu.admin ? `<button class="link" data-a="admin">Trocar a senha de alguém</button><br>` : ""}${S.turma ? `<button class="link" data-a="sairturma">Sair da turma</button><br>` : ""}<button class="link perigo" data-a="apagar">Apagar minha conta</button></div>`;
 
 function abrir(html) { janela.innerHTML = html; if (!janela.open) janela.showModal(); }
@@ -133,6 +135,27 @@ function janelaNovo() {
   <p class="erro" role="alert"></p><button class="btn">Adicionar hábito</button>${FECHAR}</form>`);
 }
 const confirmar = (t, p, a, b) => abrir(`<h2>${t}</h2><p style="margin-bottom:20px">${p}</p><button class="btn" data-a="${a}" style="margin-bottom:10px">${b}</button>${FECHAR}`);
+// ---------- Como funciona ----------
+const GUIA = [
+  ["Escolha seus hábitos", "Pelo menos 3, na frequência que cabe na sua vida.",
+    () => `<div class="g-chips">${[["Tocar violão", 1], ["Meditação", 0], ["Ler um livro", 1], ["Exercício físico", 1], ["Estudar uma língua", 0], ["Ler a Bíblia", 0]].map(([n, on]) => `<span class="${on ? "on" : ""}">${n}</span>`).join("")}</div>`],
+  ["Marque os hábitos com um toque", "Esqueceu? Dá pra marcar ontem.",
+    () => `<div class="g-marca"><div class="escolha"><b>Hoje</b><span>Ontem</span></div><div class="marca" data-on><svg viewBox="0 0 30 24"><path d="M4 13l8 7L26 4"/></svg></div><strong>Tocar violão</strong></div>`],
+  ["Crie novas rotinas COM os seus amigos", "Vendo o seu balão subir!",
+    () => `<div class="pista"><div class="raias">${[[.45, 2], [.86, 0], [.62, 1]].map(([p, c]) => raia(p, balao(...CORES[c], Math.round(p * 100)))).join("")}<div class="chegada"></div></div></div>`],
+  ["Cuidado com a prenda", "O último lugar paga!",
+    () => `<div class="g-prenda">${balao("#80697A", "#fff", "cadeado")}<strong>Mandar um áudio cantando no grupo</strong></div>`]];
+let passo = 0;
+const chaveGuia = () => "guia-" + S.eu.id;
+function guia(n = 0) {
+  passo = n; try { localStorage.setItem(chaveGuia(), "1"); } catch {}
+  const [t, p, arte] = GUIA[n], fim = n === GUIA.length - 1, faltam = S.habitos.length < S.regras.min;
+  janela.className = "guia";
+  abrir(`<div class="g-topo"><span class="passos" role="img" aria-label="Passo ${n + 1} de ${GUIA.length}">${GUIA.map((_, i) => `<i class="${i <= n ? "on" : ""}"></i>`).join("")}</span>${fim ? "" : `<button class="link" data-a="fechar">Pular</button>`}</div>
+  <div class="g-arte" aria-hidden="true">${arte()}</div><h2 tabindex="-1">${t}</h2><p>${p}</p>
+  <div class="g-pe">${n ? `<button class="btn claro" data-a="guia" data-v="${n - 1}">Voltar</button>` : ""}<button class="btn" data-a="${fim ? "fimguia" : "guia"}" data-v="${n + 1}">${fim ? (faltam ? "Escolher meus hábitos" : "Bora!") : "Continuar"}</button></div>`);
+  janela.scrollTop = 0; janela.querySelector("h2").focus({ preventScroll: true });
+}
 let alvoId;
 const acoes = {
   recarregar: carregar, modo() { modo = modo === "criar" ? "entrar" : "criar"; desenhar(); },
@@ -150,6 +173,8 @@ const acoes = {
   async convidar() { const link = `${location.origin}/?convite=${S.turma.codigo}`, text = `Bora correr comigo na turma ${S.turma.nome}? Cada um escolhe seus hábitos e a gente se cobra.`;
     if (navigator.share) try { await navigator.share({ text, url: link }); return; } catch (e) { if (e.name === "AbortError") return; }
     try { await navigator.clipboard.writeText(`${text} ${link}`); dizer("Convite copiado"); } catch { dizer("Não deu para copiar. Passe o código da turma."); } },
+  guia(v) { guia(+v || 0); },
+  fimguia() { janela.close(); janela.className = ""; aba = "hoje"; desenhar(); scrollTo(0, 0); if (S.habitos.length < S.regras.min) janelaNovo(); },
   verprenda(v) { mostrarPrenda(S.prendas.find(p => p.id == v)); },
   async cumpriu(v) { await api("POST", `prendas/${v}/ok`); dizer("Confirmado"); await carregar(); },
   async trocar(v) { await api("POST", `prendas/${v}/trocar`); await carregar(); const p = S.prendas.find(x => x.id == v); if (p) mostrarPrenda(p); },
@@ -167,7 +192,7 @@ document.addEventListener("click", async ev => {
   const b = ev.target.closest("[data-a]"); if (!b) return;
   try { await acoes[b.dataset.a](b.dataset.v, b); } catch (e) { if (e.status === 401) carregar(); dizer(e.message); }
 });
-janela.addEventListener("close", () => janela.className = "");
+janela.addEventListener("close", () => { if (!janela.open) janela.className = ""; });
 document.addEventListener("change", ev => { if (ev.target.name === "periodo") ev.target.form.vezes.max = ev.target.value === "mes" ? 20 : 7; });
 document.addEventListener("submit", async ev => {
   ev.preventDefault(); const f = ev.target, rota = f.dataset.f, botao = f.querySelector(".btn"), d = Object.fromEntries(new FormData(f));
