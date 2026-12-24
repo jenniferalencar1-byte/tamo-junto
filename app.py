@@ -9,14 +9,17 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import (Boolean, Column, Date, DateTime, ForeignKey, Integer, MetaData, String,
+from sqlalchemy import (Boolean, Column, Date, DateTime, ForeignKey, Integer, LargeBinary, MetaData, String,
                         Table, UniqueConstraint, create_engine, delete, event, func, insert, select, update)
 from sqlalchemy.exc import IntegrityError
 
 # ---------- Regras do jogo: mexa aqui ----------
 MIN_HABITOS = 3      # hábitos necessários para entrar na corrida
 META_TURMA = 70      # % de média que a turma precisa alcançar
+SEMANAS = 4          # duração da temporada
+BATIDAS = 3          # semanas com a meta batida para ganhar o prêmio no Modo Tamo Junto
 LIVRE = 80           # quem cumpre esta % ou mais nunca paga prenda
+FOTO_DIAS = 7        # depois desses dias a foto é apagada
 HORA_FECHA = 12      # a semana fecha na segunda, nesta hora (até lá dá para marcar o domingo)
 PRENDAS = ["Mandar um áudio cantando no grupo", "Pagar um café para o campeão", "Selfie com um desconhecido (peça licença antes)",
     "Usar por 1 hora a foto de perfil que o campeão escolher", "Gravar um vídeo dançando 15 segundos",
@@ -71,6 +74,14 @@ prendas = Table("prendas", md, Column("id", Integer, primary_key=True),
     Column("campeoes", String(400), nullable=False), Column("cumprida", Date), Column("trocada", Date))
 oks = Table("oks", md, Column("prenda_id", Integer, fk("prendas.id"), primary_key=True),
     Column("pessoa_id", Integer, fk("pessoas.id"), primary_key=True))
+temporadas = Table("temporadas", md, Column("turma_id", Integer, fk("turmas.id"), primary_key=True),
+    Column("inicio", Date, primary_key=True), Column("modo", String(12), nullable=False), Column("premio", String(80), nullable=False, default=""))
+donos = Table("donos", md, Column("turma_id", Integer, fk("turmas.id"), primary_key=True),
+    Column("pessoa_id", Integer, fk("pessoas.id"), nullable=False))
+notas = Table("notas", md, Column("turma_id", Integer, fk("turmas.id"), primary_key=True), Column("semana", Date, primary_key=True),
+    Column("pessoa_id", Integer, fk("pessoas.id"), primary_key=True), Column("pct", Integer, nullable=False))
+fotos = Table("fotos", md, Column("feito_id", Integer, fk("feitos.id"), primary_key=True),
+    Column("dados", LargeBinary, nullable=False), Column("quando", DateTime(timezone=True), nullable=False, index=True))
 md.create_all(engine)
 
 app = FastAPI(title="Tamo Junto", docs_url=None, redoc_url=None, openapi_url=None)
@@ -108,7 +119,10 @@ class Conta(BaseModel):
 class Login(BaseModel):
     usuario: str = Field(max_length=24)
     senha: str = Field(max_length=100)
-class NovaTurma(BaseModel): nome: str = Field(min_length=1, max_length=40)
+class NovaTurma(BaseModel):
+    nome: str = Field(min_length=1, max_length=40)
+    modo: str = Field("competicao", pattern="^(competicao|junto)$")
+    premio: str = Field("", max_length=80)
 class Convite(BaseModel): codigo: str = Field(max_length=12)
 class Habito(BaseModel):
     nome: str = Field(min_length=1, max_length=40)
@@ -183,6 +197,8 @@ def criar_turma(d: NovaTurma, p=Depends(eu)):
     with engine.begin() as c:
         tid = c.execute(insert(turmas).values(nome=d.nome.strip() or "Turma", codigo=codigo).returning(turmas.c.id)).scalar_one()
         c.execute(insert(opcoes), [{"turma_id": tid, "texto": x} for x in PRENDAS])
+        c.execute(insert(donos).values(turma_id=tid, pessoa_id=p.id))
+        c.execute(insert(temporadas).values(turma_id=tid, inicio=semana_de(hoje())[0], modo=d.modo, premio=d.premio.strip()))
         c.execute(update(pessoas).where(pessoas.c.id == p.id).values(turma_id=tid, entrou=hoje()))
     return {"ok": True}
 
@@ -246,6 +262,43 @@ def desmarcar(hid: int, dia: date, p=Depends(eu)):
         dia_valido(dia, meu_habito(c, hid, p))
         c.execute(delete(feitos).where(feitos.c.habito_id == hid, feitos.c.dia == dia))
     return {"ok": True}
+
+FOTO_MAX = 1_500_000
+async def corpo_foto(req: Request):
+    dados = bytearray()
+    async for parte in req.stream():
+        dados += parte
+        if len(dados) > FOTO_MAX: erro("A foto ficou grande demais. Tente outra.", 413)
+    if dados[:3] != b"\xff\xd8\xff": erro("Não consegui ler essa foto. Tente outra.")
+    return bytes(dados)
+
+def feito_no_dia(c, hid, dia):
+    return c.execute(select(feitos.c.id).where(feitos.c.habito_id == hid, feitos.c.dia == dia)).scalar()
+
+@app.put("/api/habitos/{hid}/{dia}/foto")
+def por_foto(hid: int, dia: date, p=Depends(eu), dados: bytes = Depends(corpo_foto)):
+    with engine.begin() as c:
+        h = meu_habito(c, hid, p); dia_valido(dia, h)
+        if h.privado: erro("Hábito privado não tem foto.")
+        fid = feito_no_dia(c, hid, dia) or erro("Marque o hábito antes de pôr a foto.")
+        c.execute(delete(fotos).where(fotos.c.feito_id == fid))
+        c.execute(insert(fotos).values(feito_id=fid, dados=dados, quando=agora()))
+    return {"ok": True}
+
+@app.delete("/api/foto/{fid}")
+def tirar_foto(fid: int, p=Depends(eu)):
+    minhas = select(feitos.c.id).join(habitos).where(habitos.c.pessoa_id == p.id)
+    with engine.begin() as c: c.execute(delete(fotos).where(fotos.c.feito_id == fid, fotos.c.feito_id.in_(minhas)))
+    return {"ok": True}
+
+@app.get("/api/foto/{fid}")
+def ver_foto(fid: int, p=Depends(eu)):
+    with engine.connect() as c:
+        f = c.execute(select(fotos.c.dados, habitos.c.privado, pessoas.c.id, pessoas.c.turma_id)
+            .select_from(fotos.join(feitos).join(habitos).join(pessoas, pessoas.c.id == habitos.c.pessoa_id))
+            .where(fotos.c.feito_id == fid, fotos.c.quando > agora() - timedelta(days=FOTO_DIAS))).first()
+    if not f or f.privado or (f.id != p.id and (not p.turma_id or f.turma_id != p.turma_id)): erro("Essa foto não existe mais.", 404)
+    return Response(f.dados, media_type="image/jpeg")
 
 @app.post("/api/forca/{fid}")
 def dar_forca(fid: int, p=Depends(eu)):
@@ -313,37 +366,101 @@ def trocar(prid: int, p=Depends(eu)):
         c.execute(update(prendas).where(prendas.c.id == prid).values(texto=secrets.choice(outras), trocada=hoje()))
     return {"ok": True}
 
-def fechar_semana(tid):
-    """Fecha a semana passada uma única vez: guarda o campeão e sorteia a prenda do último lugar."""
-    d = hoje(); si, _ = semana_de(d); ini, fim = si - timedelta(7), si - timedelta(1)
-    if d == si and hora() < HORA_FECHA: return
-    chave = (fechamentos.c.turma_id == tid) & (fechamentos.c.semana == ini)
+def fechar_semanas(tid):
+    """Fecha cada semana uma única vez: guarda as notas e, no Modo Competição, o campeão e a prenda do último lugar."""
+    d = hoje(); si, _ = semana_de(d)
+    semanas = [si - timedelta(7 * k) for k in (4, 3, 2, 1)]
+    if d == si and hora() < HORA_FECHA: semanas.pop()
     with engine.connect() as c:
-        if c.execute(select(fechamentos.c.semana).where(chave)).first(): return
-    try:
-        with engine.begin() as c:
-            c.execute(insert(fechamentos).values(turma_id=tid, semana=ini, campeoes="", pct=0))
-            gente = c.execute(select(pessoas).where(pessoas.c.turma_id == tid, pessoas.c.entrou <= fim)).all()
-            if not gente: return
-            ids = [g.id for g in gente]; por_pessoa, dias = defaultdict(list), defaultdict(set)
-            for h in c.execute(select(habitos).where(habitos.c.pessoa_id.in_(ids))): por_pessoa[h.pessoa_id].append(h)
-            for f in c.execute(select(feitos).join(habitos).where(habitos.c.pessoa_id.in_(ids), feitos.c.dia >= ini)): dias[f.habito_id].add(f.dia)
-            notas = [l for l in corrida(gente, por_pessoa, dias, ini, fim, False, True)["linhas"] if l["pct"] is not None]
-            devendo = set(c.execute(select(prendas.c.pessoa_id).where(prendas.c.turma_id == tid, prendas.c.cumprida.is_(None))).scalars())
-            livres = [l for l in notas if l["id"] not in devendo]
-            if not livres: return
-            topo = max(l["pct"] for l in livres)
-            if topo == 0: return
-            nomes = [l["nome"] for l in livres if l["pct"] == topo]
-            campeoes = nomes[0] if len(nomes) == 1 else ", ".join(nomes[:-1]) + " e " + nomes[-1]
-            c.execute(update(fechamentos).where(chave).values(campeoes=campeoes, pct=topo))
-            pior = min(l["pct"] for l in notas)
-            lista = c.execute(select(opcoes.c.texto).where(opcoes.c.turma_id == tid)).scalars().all()
-            if pior < min(topo, LIVRE) and lista:
-                for l in livres:
-                    if l["pct"] == pior:
-                        c.execute(insert(prendas).values(turma_id=tid, pessoa_id=l["id"], semana=ini, texto=secrets.choice(lista), campeoes=campeoes))
-    except IntegrityError: pass  # outra pessoa abriu o app no mesmo instante e já fechou
+        prontas = set(c.execute(select(fechamentos.c.semana).where(fechamentos.c.turma_id == tid, fechamentos.c.semana >= semanas[0])).scalars())
+        ts = ler_temporadas(c, tid)
+    for ini in semanas:
+        if ini in prontas: continue
+        try:
+            with engine.begin() as c: fechar(c, tid, ini, modo_em(ts, ini), sortear=ini == si - timedelta(7))
+        except IntegrityError: pass  # outra pessoa abriu o app no mesmo instante e já fechou
+
+def fechar(c, tid, ini, modo, sortear):
+    fim = ini + timedelta(6)
+    c.execute(insert(fechamentos).values(turma_id=tid, semana=ini, campeoes="", pct=0))
+    gente = c.execute(select(pessoas).where(pessoas.c.turma_id == tid, pessoas.c.entrou <= fim)).all()
+    if not gente: return
+    ids = [g.id for g in gente]; por_pessoa, dias = defaultdict(list), defaultdict(set)
+    for h in c.execute(select(habitos).where(habitos.c.pessoa_id.in_(ids))): por_pessoa[h.pessoa_id].append(h)
+    for f in c.execute(select(feitos).join(habitos).where(habitos.c.pessoa_id.in_(ids), feitos.c.dia >= ini)): dias[f.habito_id].add(f.dia)
+    ns = [l for l in corrida(gente, por_pessoa, dias, ini, fim, False, True)["linhas"] if l["pct"] is not None]
+    if ns: c.execute(insert(notas), [{"turma_id": tid, "semana": ini, "pessoa_id": l["id"], "pct": l["pct"]} for l in ns])
+    if modo != "competicao": return
+    devendo = set(c.execute(select(prendas.c.pessoa_id).where(prendas.c.turma_id == tid, prendas.c.cumprida.is_(None))).scalars())
+    livres = [l for l in ns if l["id"] not in devendo]
+    topo = max((l["pct"] for l in livres), default=0)
+    if topo == 0: return
+    campeoes = juntar([l["nome"] for l in livres if l["pct"] == topo])
+    c.execute(update(fechamentos).where(fechamentos.c.turma_id == tid, fechamentos.c.semana == ini).values(campeoes=campeoes, pct=topo))
+    pior = min(l["pct"] for l in ns)
+    lista = c.execute(select(opcoes.c.texto).where(opcoes.c.turma_id == tid)).scalars().all()
+    if sortear and pior < min(topo, LIVRE) and lista:
+        for l in livres:
+            if l["pct"] == pior:
+                c.execute(insert(prendas).values(turma_id=tid, pessoa_id=l["id"], semana=ini, texto=secrets.choice(lista), campeoes=campeoes))
+
+
+# ---------- Modos e temporadas ----------
+def juntar(nomes): return nomes[0] if len(nomes) == 1 else ", ".join(nomes[:-1]) + " e " + nomes[-1]
+def ler_temporadas(c, tid): return c.execute(select(temporadas).where(temporadas.c.turma_id == tid).order_by(temporadas.c.inicio)).all()
+def modo_em(ts, dia): return next((t.modo for t in reversed(ts) if t.inicio <= dia), "competicao")
+
+def ciclos(ts, ate):
+    """Cada escolha vale por temporadas de 4 semanas que se repetem até a próxima escolha."""
+    saida = []
+    for k, t in enumerate(ts):
+        ini, prox = t.inicio, ts[k + 1].inicio if k + 1 < len(ts) else None
+        while ini <= ate and (prox is None or ini < prox):
+            fim = ini + timedelta(7 * SEMANAS - 1)
+            if prox: fim = min(fim, prox - timedelta(1))
+            saida.append({"numero": len(saida) + 1, "modo": t.modo, "premio": t.premio, "inicio": ini, "fim": fim})
+            ini += timedelta(7 * SEMANAS)
+    return saida
+
+def resultado(ciclo, por_semana, nomes):
+    """Semanas da temporada, com a média da turma, e o placar de cada pessoa."""
+    semanas, soma = [], defaultdict(list)
+    ini = ciclo["inicio"]
+    while ini <= ciclo["fim"]:
+        ns = por_semana.get(ini)
+        media = round(sum(ns.values()) / len(ns)) if ns else None
+        semanas.append({"inicio": ini, "media": media, "batida": media is not None and media >= META_TURMA})
+        for pid, pct in (ns or {}).items(): soma[pid].append(pct)
+        ini += timedelta(7)
+    fechadas = sum(1 for x in semanas if x["media"] is not None)
+    placar = [{"nome": nomes[pid], "pct": round(sum(v) / fechadas)} for pid, v in soma.items() if pid in nomes]
+    placar.sort(key=lambda l: (-l["pct"], l["nome"].lower()))
+    return {**ciclo, "semanas": semanas, "batidas": sum(x["batida"] for x in semanas), "precisa": BATIDAS, "placar": placar}
+
+def dono_de(c, tid):
+    """Quem criou a turma. Se saiu, passa para quem está há mais tempo."""
+    na_turma = c.execute(select(pessoas.c.id).where(pessoas.c.turma_id == tid).order_by(pessoas.c.entrou, pessoas.c.id)).scalars().all()
+    d = c.execute(select(donos.c.pessoa_id).where(donos.c.turma_id == tid)).scalar()
+    return d if d in na_turma else na_turma[0] if na_turma else None
+
+class Temporada(BaseModel):
+    modo: str = Field(pattern="^(competicao|junto)$")
+    premio: str = Field("", max_length=80)
+    inicio: date
+
+@app.post("/api/temporada")
+def nova_temporada(d: Temporada, p=Depends(eu)):
+    if not p.turma_id: erro("Entre em uma turma primeiro.")
+    if d.inicio not in proximas_segundas(): erro("Escolha uma das próximas segundas-feiras.")
+    with engine.begin() as c:
+        if dono_de(c, p.turma_id) != p.id: erro("Só quem criou a turma escolhe o modo.", 403)
+        c.execute(delete(temporadas).where(temporadas.c.turma_id == p.turma_id, temporadas.c.inicio > hoje()))
+        c.execute(insert(temporadas).values(turma_id=p.turma_id, inicio=d.inicio, modo=d.modo, premio=d.premio.strip()))
+    return {"ok": True}
+
+def proximas_segundas():
+    si, _ = semana_de(hoje())
+    return [si + timedelta(7 * k) for k in range(1, SEMANAS + 1)]
 
 
 # ---------- Pontuação ----------
@@ -385,7 +502,8 @@ def corrida(gente, por_pessoa, dias_feitos, ini, fim, mensal, passada=False):
 
 @app.get("/api/estado")
 def estado(p=Depends(eu)):
-    if p.turma_id: fechar_semana(p.turma_id)
+    if p.turma_id: fechar_semanas(p.turma_id)
+    with engine.begin() as c: c.execute(delete(fotos).where(fotos.c.quando <= agora() - timedelta(days=FOTO_DIAS)))
     d = hoje()
     si, sf = semana_de(d); mi, mf = mes_de(d); pi, pf = si - timedelta(7), sf - timedelta(7)
     with engine.connect() as c:
@@ -397,17 +515,26 @@ def estado(p=Depends(eu)):
         ultimos = dict(c.execute(select(habitos.c.pessoa_id, func.max(feitos.c.dia)).join(feitos)
                                  .where(habitos.c.pessoa_id.in_(ids)).group_by(habitos.c.pessoa_id)).all())
         rec = c.execute(select(feitos.c.id, feitos.c.dia, feitos.c.quando, habitos.c.nome, habitos.c.privado, habitos.c.pessoa_id)
-                        .join(habitos).where(habitos.c.pessoa_id.in_(ids)).order_by(feitos.c.id.desc()).limit(8)).all()
+                        .join(habitos).where(habitos.c.pessoa_id.in_(ids)).order_by(feitos.c.id.desc()).limit(12)).all()
         abertas = c.execute(select(prendas).where(prendas.c.turma_id == p.turma_id, prendas.c.pessoa_id.in_(ids),
                                                   prendas.c.cumprida.is_(None)).order_by(prendas.c.id)).all() if turma else []
         votos = c.execute(select(oks).where(oks.c.prenda_id.in_([x.id for x in abertas]))).all() if abertas else []
         fechada = c.execute(select(fechamentos).where(fechamentos.c.turma_id == p.turma_id, fechamentos.c.semana == pi)).first() if turma else None
         lista = c.execute(select(opcoes.c.id, opcoes.c.texto).where(opcoes.c.turma_id == p.turma_id).order_by(opcoes.c.id)).all() if turma else []
         trocou = ja_trocou(c, p.id)
+        ts = ler_temporadas(c, p.turma_id) if turma else []
+        dono = dono_de(c, p.turma_id) if turma else None
+        cs = ciclos(ts, d)
+        por_semana = defaultdict(dict)
+        if cs:
+            for n in c.execute(select(notas).where(notas.c.turma_id == p.turma_id, notas.c.semana >= cs[-2:][0]["inicio"])): por_semana[n.semana][n.pessoa_id] = n.pct
+        com_foto = {f.feito_id: int(f.quando.timestamp()) for f in c.execute(select(fotos.c.feito_id, fotos.c.quando)
+                    .join(feitos, feitos.c.id == fotos.c.feito_id).join(habitos).where(habitos.c.pessoa_id.in_(ids)))}
         fz = c.execute(select(forcas).where(forcas.c.feito_id.in_([r.id for r in rec]))).all() if rec else []
     por_pessoa, dias = defaultdict(list), defaultdict(set)
     for h in hs: por_pessoa[h.pessoa_id].append(h)
     for f in fs: dias[f.habito_id].add(f.dia)
+    foto_em = {(f.habito_id, f.dia): f"{f.id}?v={com_foto[f.id]}" for f in fs if f.id in com_foto}
     nomes = {g.id: g.nome for g in gente}
     ativos = lambda pid: [h for h in por_pessoa[pid] if not h.encerrado]
 
@@ -417,8 +544,21 @@ def estado(p=Depends(eu)):
         meus.append({"id": h.id, "nome": h.nome, "minimo": h.minimo, "periodo": h.periodo, "vezes": h.vezes,
             "privado": h.privado, "alvo": alvo(h, ini, fim, h.periodo == "mes"), "criado": h.criado,
             "feitos": sum(ini <= x <= fim for x in dias[h.id]),
-            "hoje": d in dias[h.id], "ontem": d - timedelta(1) in dias[h.id]})
+            "hoje": d in dias[h.id], "ontem": d - timedelta(1) in dias[h.id],
+            "foto": {"hoje": foto_em.get((h.id, d)), "ontem": foto_em.get((h.id, d - timedelta(1)))}})
+    atual = resultado(cs[-1], por_semana, nomes) if cs else None
+    if atual: atual["semana"] = (d - atual["inicio"]).days // 7 + 1
+    fim = resultado(cs[-2], por_semana, nomes) if len(cs) > 1 and atual["semana"] == 1 else None
+    if fim and (fim["semanas"][-1]["media"] is None or len(fim["semanas"]) < SEMANAS): fim = None
+    if fim:
+        topo = fim["placar"][0]["pct"] if fim["placar"] else 0
+        fim["ganhou"] = fim["batidas"] >= BATIDAS if fim["modo"] == "junto" else topo > 0
+        fim["campeoes"] = juntar([l["nome"] for l in fim["placar"] if l["pct"] == topo]) if topo else ""
+    futura = next((t for t in ts if t.inicio > d), None)
     return {
+        "modo": modo_em(ts, d), "temporada": atual, "encerrada": fim, "segundas": proximas_segundas(),
+        "proxima": {"modo": futura.modo, "premio": futura.premio, "inicio": futura.inicio} if futura else None,
+        "dono": {"id": dono, "nome": nomes[dono]} if dono else None,
         "eu": {"id": p.id, "nome": p.nome, "usuario": p.usuario, "admin": bool(ADMIN) and p.usuario == ADMIN},
         "turma": {"nome": turma.nome, "codigo": turma.codigo} if turma else None,
         "hoje": d, "ontem": d - timedelta(1), "fim_semana": sf, "fim_mes": mf,
@@ -435,6 +575,7 @@ def estado(p=Depends(eu)):
             "habitos": [{"nome": "Hábito privado" if h.privado and g.id != p.id else h.nome,
                          "periodo": h.periodo, "vezes": h.vezes} for h in ativos(g.id)]} for g in gente],
         "atividades": [{"id": r.id, "dia": r.dia, "de": nomes[r.pessoa_id], "meu": r.pessoa_id == p.id,
+            "foto": f"{r.id}?v={com_foto[r.id]}" if r.id in com_foto and not r.privado else None,
             "habito": None if r.privado and r.pessoa_id != p.id else r.nome,
             "forcas": sum(f.feito_id == r.id for f in fz),
             "dei": any(f.feito_id == r.id and f.pessoa_id == p.id for f in fz)} for r in rec],
@@ -446,7 +587,7 @@ async def cabecalhos(req, seguir):
     r.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
     r.headers["X-Content-Type-Options"] = "nosniff"
     r.headers["Referrer-Policy"] = "same-origin"
-    r.headers["Cache-Control"] = "no-store" if req.url.path.startswith("/api") else "no-cache"
+    r.headers["Cache-Control"] = "private, max-age=600" if req.url.path.startswith("/api/foto/") and r.status_code == 200 else "no-store" if req.url.path.startswith("/api") else "no-cache"
     return r
 
 @app.get("/saude")

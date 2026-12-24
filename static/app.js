@@ -22,12 +22,15 @@ function traduzir(d) {
   const c = d?.[0]?.loc?.at(-1);
   return { senha: "A senha precisa de pelo menos 8 caracteres.", usuario: "O usuário precisa de 3 a 24 letras ou números, sem espaço nem acento." }[c] || "Confira os campos e tente de novo.";
 }
-async function carregar() {
+// Atualização de fundo não pode apagar o que a pessoa está digitando.
+const digitando = () => [...app.querySelectorAll("form input")].some(i => i === document.activeElement || (i.type === "radio" ? i.checked !== i.defaultChecked : i.value !== i.defaultValue));
+async function carregar(fundo) {
   try { S = await api("GET", "estado"); } 
   catch (e) { if (e.status === 401) S = null; else { if (S) return dizer(e.message); app.innerHTML = `<div class="topo"><h1>Tamo Junto</h1><p>${esc(e.message)}</p><br><button class="btn" data-a="recarregar">Tentar de novo</button></div>`; return; } }
+  if (fundo === true && digitando()) return;
   desenhar();
   let viu = true; try { viu = !S || localStorage.getItem(chaveGuia()); } catch {}
-  if (!viu && !janela.open) return guia();
+  if (!viu && !janela.open) return capa();
   const minha = S?.prendas.find(p => p.pessoa === S.eu.id); let vista = null;
   try { vista = localStorage.getItem("prenda"); } catch {}
   if (minha && vista !== minha.id + minha.texto && !janela.open) mostrarPrenda(minha);
@@ -38,7 +41,7 @@ const diasAte = (a, b) => Math.round((new Date(b + "T12:00") - new Date(a + "T12
 function desenhar() {
   if (!S) return app.innerHTML = telaEntrada();
   app.innerHTML = { hoje: telaHoje, corrida: telaCorrida, turma: telaTurma }[aba]() +
-    `<nav aria-label="Principal"><div>${[["hoje", "Hoje"], ["corrida", "Ranking"], ["turma", "Turma"]].map(([k, n]) => `<button data-a="aba" data-v="${k}" ${aba === k ? 'aria-current="page"' : ""}>${n}</button>`).join("")}</div></nav>`;
+    `<nav aria-label="Principal"><div>${[["hoje", "Hoje"], ["corrida", S.turma && S.modo === "junto" ? "Balão" : "Ranking"], ["turma", "Turma"]].map(([k, n]) => `<button data-a="aba" data-v="${k}" ${aba === k ? 'aria-current="page"' : ""}>${n}</button>`).join("")}</div></nav>`;
 }
 function telaEntrada() {
   const criar = modo === "criar";
@@ -60,24 +63,68 @@ function telaHoje() {
   ${S.habitos.map(h => { const antes = S[dia] < h.criado, cheio = h.feitos >= h.alvo;
     return `<article class="habito"><button class="marca" data-a="marcar" data-v="${h.id}" aria-pressed="${h[dia]}" aria-label="${esc(h.nome)}" ${antes ? "disabled" : ""}><svg viewBox="0 0 30 24" aria-hidden="true"><path d="M4 13l8 7L26 4"/></svg></button>
     <div><h3>${esc(h.nome)}</h3><p>${h.minimo ? esc(h.minimo) + ", " + freq(h).toLowerCase() : freq(h)}${h.privado ? ". Só você vê o nome" : ""}</p>
-    <div class="passos ${cheio ? "cheio" : ""}" role="img" aria-label="${h.feitos} de ${h.alvo} ${h.periodo === "mes" ? "neste mês" : "nesta semana"}">${Array.from({ length: h.alvo }, (_, i) => `<i class="${i < h.feitos ? "on" : ""}"></i>`).join("")}</div></div>
+    <div class="passos ${cheio ? "cheio" : ""}" role="img" aria-label="${h.feitos} de ${h.alvo} ${h.periodo === "mes" ? "neste mês" : "nesta semana"}">${Array.from({ length: h.alvo }, (_, i) => `<i class="${i < h.feitos ? "on" : ""}"></i>`).join("")}</div>${h[dia] && !h.privado ? `<button class="link foto" data-a="foto" data-v="${h.id}">${h.foto[dia] ? "Trocar foto" : "Pôr foto"}</button>` : ""}</div>
     <button class="mais" data-a="habito" data-v="${h.id}" aria-label="Opções de ${esc(h.nome)}">⋮</button></article>`; }).join("")}
   ${falta > 0 ? `<p class="vazio">${n ? `Falta${falta > 1 ? "m" : ""} ${falta} hábito${falta > 1 ? "s" : ""} para você entrar na corrida.` : `Escolha pelo menos ${S.regras.min} hábitos para entrar na corrida. Comece com metas que caibam numa semana ruim.`}</p>` : "<br>"}
   <button class="btn ${falta > 0 ? "" : "claro"}" data-a="novo">Adicionar hábito</button></div>`;
 }
 function semTurma() {
   return `<div class="sec"><h2>Entrar com um código</h2><form data-f="turma/entrar"><label>Código do convite<input name="codigo" required maxlength="12" autocapitalize="characters" autocomplete="off" value="${esc(convite)}"></label><p class="erro" role="alert"></p><button class="btn">Entrar na turma</button></form></div>
-  <div class="sec"><h2>Criar uma turma</h2><form data-f="turma"><label>Nome da turma<input name="nome" required maxlength="40"></label><p class="erro" role="alert"></p><button class="btn claro">Criar turma</button></form></div>`;
+  <div class="sec"><h2>Criar uma turma</h2><form data-f="turma"><label>Nome da turma<input name="nome" required maxlength="40"></label>${camposModo("competicao")}<p class="erro" role="alert"></p><button class="btn claro">Criar turma</button></form></div>`;
+}
+const MODOS = { competicao: ["Modo Competição", "Cada um no seu balão. O último lugar da semana paga prenda."], junto: ["Modo Tamo Junto", "Todo mundo no mesmo balão. Ninguém paga prenda, e a turma ganha junto."] };
+const dataCurta = d => new Date(d + "T12:00").toLocaleDateString("pt-BR", { day: "numeric", month: "long" });
+const PREMIOS = ["Rodízio de pizza", "Ida ao cinema todo mundo junto", "Lanche entre amigos", "Churrasco de comemoração", "Viagem para um lugar top"];
+const camposModo = (modo, premio = "") => `<fieldset class="modos"><legend>Como vocês vão jogar</legend>${Object.entries(MODOS).map(([k, [n, t]]) => `<label><input type="radio" name="modo" value="${k}" ${k === modo ? "checked" : ""}><span><b>${n}</b><small>${t}</small></span></label>`).join("")}</fieldset>
+  <label>Prêmio da temporada<select name="opcao">${[["", "Sem prêmio"], ...PREMIOS.map(p => [p, p]), ["outro", "Outro"]].map(([v, n]) => `<option value="${v}" ${v === (premio && !PREMIOS.includes(premio) ? "outro" : premio) ? "selected" : ""}>${n}</option>`).join("")}</select><small>A temporada dura 4 semanas</small></label>
+  <label class="qual" ${premio && !PREMIOS.includes(premio) ? "" : "hidden"}>Qual prêmio?<input name="premio" maxlength="80" autocomplete="off" value="${PREMIOS.includes(premio) ? "" : esc(premio)}" ${premio && !PREMIOS.includes(premio) ? "required" : ""}></label>`;
+function encerrada() {
+  const f = S.encerrada; if (!f) return "";
+  const premio = f.premio ? ` Prêmio: ${esc(f.premio)}.` : "";
+  return `<p class="campeao">Temporada ${f.numero}: ${f.modo === "junto" ? (f.ganhou ? `a turma bateu a meta em ${f.batidas} semanas!${premio}` : `a turma bateu a meta em ${f.batidas} de ${f.precisa} semanas. Agora vai!`) : f.ganhou ? `${esc(f.campeoes)} no topo, com ${f.placar[0].pct}%.${premio}` : "ninguém pontuou."}</p>`;
+}
+const semanasDaTemporada = t => `<ol class="semanas">${t.semanas.map((x, i) => { const estado = x.media !== null ? (x.batida ? "bateu" : "nao") : i + 1 === t.semana ? "agora" : "";
+  return `<li class="${estado}"><b>${x.media !== null ? x.media + "%" : i + 1 === t.semana ? "Agora" : "–"}</b><span>Semana ${i + 1}</span></li>`; }).join("")}</ol>`;
+function balaoDaTurma(texto) {
+  const gente = S.gente.slice(0, 5), w = Math.max(56, gente.length * 26 + 10);
+  return `<svg viewBox="0 0 200 236" aria-hidden="true"><path d="M70 160l10 38M130 160l-10 38" stroke="#4A1836" stroke-width="3"/><clipPath id="pano"><path d="M100 1C150 1 184 38 184 82C184 120 152 138 132 160H68C48 138 16 120 16 82C16 38 50 1 100 1Z"/></clipPath><path d="M100 1C150 1 184 38 184 82C184 120 152 138 132 160H68C48 138 16 120 16 82C16 38 50 1 100 1Z" fill="#D23545"/><g clip-path="url(#pano)"><path d="M100 1C160 30 160 110 124 164H76C40 110 40 30 100 1Z" fill="#F7B733"/><path d="M100 1C124 40 122 110 110 164H90C78 110 76 40 100 1Z" fill="#FFDDE3"/></g><rect x="64" y="156" width="72" height="10" rx="4" fill="#8E3B6F"/><rect x="58" y="66" width="84" height="42" rx="21" fill="#4A1836"/><text x="100" y="96" fill="#fff">${texto || (S.semana.media ?? 0) + "%"}</text>
+  ${gente.map((g, i) => { const x = 100 + (i - (gente.length - 1) / 2) * 26, [cor, tinta] = CORES[i % CORES.length]; return `<circle cx="${x}" cy="198" r="12" fill="${cor}" stroke="#fff" stroke-width="2"/><text class="mini" x="${x}" y="203" fill="${tinta}">${esc([...g.nome][0].toUpperCase())}</text>`; }).join("")}
+  <rect x="${100 - w / 2}" y="206" width="${w}" height="29" rx="7" fill="#4A1836"/></svg>`;
+}
+function telaJunto() {
+  const c = S.semana, meta = S.regras.meta, m = c.media ?? 0, falta = diasAte(S.hoje, S.fim_semana), t = S.temporada, restam = t.precisa - t.batidas;
+  const linhas = [...c.linhas].sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
+  return `${encerrada() || (S.domingo_aberto ? `<p class="campeao">Ainda dá para marcar o domingo. A semana passada fecha hoje às ${S.hora_fecha}h.</p>` : "")}
+  <header class="topo"><h1>${esc(S.turma.nome)}</h1><p>Modo Tamo Junto. ${falta === 0 ? "A semana fecha hoje." : falta === 1 ? "Falta 1 dia para fechar a semana." : `Faltam ${falta} dias para fechar a semana.`}</p></header>
+  <div class="pista junto"><div class="raias"><div class="raia"><div class="ceu"><div class="balao" style="--p:${Math.min(1, m / meta)}">${balaoDaTurma()}</div></div></div><div class="chegada" aria-hidden="true"></div></div></div>
+  <div class="sec"><h2>${m >= meta ? "Meta da semana batida!" : `Faltam ${meta - m} pontos para a chegada`}</h2><p class="suave">O balão sobe com a média da turma, e a chegada é ${meta}%.</p></div>
+  ${quadros()}
+  <div class="sec"><h2>Temporada ${t.numero}</h2><p class="suave">${restam > 0 ? `Bater a meta em mais ${restam} ${restam > 1 ? "semanas" : "semana"} garante o prêmio` : "Prêmio garantido"}${t.premio ? `: ${esc(t.premio)}` : ""}.</p>${semanasDaTemporada(t)}</div>
+  <div class="sec"><h2>Quem está no balão</h2>${linhas.map(l => `<div class="linha"><div><strong>${esc(l.nome)}</strong><p>${l.pct === null ? (l.faltam ? `Falta${l.faltam > 1 ? "m" : ""} ${l.faltam} hábito${l.faltam > 1 ? "s" : ""} para entrar` : "Sem meta nesta semana") : `${l.pct}% da própria meta`}</p></div>${l.id === S.eu.id ? "" : `<button class="forca" data-a="cutucar" data-v="${l.id}">Cutucar</button>`}</div>`).join("")}</div>`;
+}
+function secaoTemporada() {
+  const t = S.temporada, p = S.proxima, dono = S.dono.id === S.eu.id;
+  return `<div class="sec"><h2>${MODOS[S.modo][0]}</h2><p class="suave">${t ? `Temporada ${t.numero}, semana ${t.semana} de ${t.semanas.length}. Vai até ${dataCurta(t.fim)}.${t.premio ? ` Prêmio: ${esc(t.premio)}.` : ""}` : "A primeira temporada ainda não começou."}</p>
+  ${p ? `<p style="margin-top:8px">A partir de ${dataCurta(p.inicio)}: <strong>${MODOS[p.modo][0]}</strong>${p.premio ? `, valendo ${esc(p.premio)}` : ""}.</p>` : ""}
+  ${dono ? `<button class="btn claro" style="margin-top:14px" data-a="modoturma">${p ? "Mudar a próxima temporada" : "Escolher o modo da próxima temporada"}</button>` : `<p class="suave" style="margin-top:8px">Quem escolhe o modo é ${esc(S.dono.nome)}.</p>`}</div>`;
+}
+function janelaModo() {
+  const p = S.proxima, t = S.temporada, seguinte = t ? new Date(new Date(t.fim + "T12:00").getTime() + 864e5).toISOString().slice(0, 10) : S.segundas[0], padrao = p ? p.inicio : seguinte;
+  abrir(`<h2>Próxima temporada</h2><form data-f="temporada">${camposModo(p ? p.modo : S.modo, p ? p.premio : t?.premio)}
+  <label>Começa em<select name="inicio">${S.segundas.map(d => `<option value="${d}" ${d === padrao ? "selected" : ""}>segunda, ${dataCurta(d)}</option>`).join("")}</select>${t ? `<small>A temporada atual vai até ${dataCurta(t.fim)}. Começar antes encerra ela mais cedo</small>` : ""}</label>
+  <p class="erro" role="alert"></p><button class="btn">Salvar temporada</button>${FECHAR}</form>`);
 }
 function telaCorrida() {
   if (!S.turma) return `<header class="topo"><h1>Ranking</h1><p>A corrida é em turma. Entre em uma ou crie a sua.</p></header>${semTurma()}`;
+  if (S.modo === "junto") return telaJunto();
   const c = foraDoRanking(S[periodo]), falta = diasAte(S.hoje, periodo === "semana" ? S.fim_semana : S.fim_mes);
   const meta = S.regras.meta, bateu = c.media >= meta;
-  return `${S.campeoes ? `<p class="campeao">Semana passada: ${esc(S.campeoes.nomes)} no topo, com ${S.campeoes.pct}%</p>` : S.domingo_aberto ? `<p class="campeao">Ainda dá para marcar o domingo. A semana passada fecha hoje às ${S.hora_fecha}h.</p>` : ""}
+  return `${encerrada()}${S.campeoes ? `<p class="campeao">Semana passada: ${esc(S.campeoes.nomes)} no topo, com ${S.campeoes.pct}%</p>` : S.domingo_aberto ? `<p class="campeao">Ainda dá para marcar o domingo. A semana passada fecha hoje às ${S.hora_fecha}h.</p>` : ""}
   <header class="topo"><h1>${esc(S.turma.nome)}</h1><p>${falta === 0 ? "Último dia. A corrida fecha hoje." : falta === 1 ? "Falta 1 dia para fechar." : `Faltam ${falta} dias para fechar.`}</p></header>
   <div style="padding:0 20px"><div class="escolha" role="group" aria-label="Período">${[["semana", "Semana"], ["mes", "Mês"]].map(([k, n]) => `<button data-a="periodo" data-v="${k}" aria-pressed="${periodo === k}">${n}</button>`).join("")}</div></div>
   ${pista(c.linhas)}${quadros()}
   ${c.media === null ? "" : `<div class="media"><h2>${bateu ? "Meta da turma batida!" : `Faltam ${meta - c.media} pontos para a meta da turma`}</h2><div class="barra ${bateu ? "bateu" : ""}" style="--w:${c.media}%;--m:${meta}%"><b></b><i></i></div><p class="suave">A média está em ${c.media}%. A meta é ${meta}%, e todo mundo empurra junto.</p></div>`}
+  ${S.temporada ? `<div class="sec"><h2>Temporada ${S.temporada.numero}</h2><p class="suave">Semana ${S.temporada.semana} de ${S.temporada.semanas.length}.${S.temporada.premio ? ` Prêmio: ${esc(S.temporada.premio)}.` : ""} Vence quem tiver a maior média das semanas.</p>${S.temporada.placar.map((l, i, a) => `<div class="linha"><strong>${1 + a.filter(o => o.pct > l.pct).length}º ${esc(l.nome)}</strong><span>${l.pct}%</span></div>`).join("") || `<p class="suave" style="margin-top:8px">O placar aparece quando a primeira semana fechar.</p>`}</div>` : ""}
   <div class="sec"><h2>Como conta</h2><p class="suave">Vale quanto você cumpriu da sua própria meta, com teto de 100% em cada hábito. A semana zera toda segunda e o último lugar paga prenda, a não ser que tenha cumprido ${S.livre}% ou mais. ${periodo === "semana" ? "Hábitos mensais entram só na corrida do mês." : "O mês junta os hábitos semanais e mensais."}</p></div>`;
 }
 const CORES = [["#D23545", "#fff"], ["#F7B733", "#4A1836"], ["#8E3B6F", "#fff"], ["#F48FB1", "#4A1836"], ["#2B8C7E", "#fff"], ["#E8703A", "#4A1836"]];
@@ -114,11 +161,12 @@ function telaTurma() {
   const ult = g => { if (!g.ultimo) return "Ainda não marcou nada"; const d = diasAte(g.ultimo, S.hoje); return d <= 0 ? "Marcou hoje" : d === 1 ? "Última marcação ontem" : `Sem marcar há ${d} dias`; };
   return `<header class="topo"><h1>${esc(S.turma.nome)}</h1><p>${S.gente.length === 1 ? "Só você por enquanto. Chame o pessoal." : S.gente.length + " pessoas na corrida."}</p></header>
   <div style="padding:0 20px"><button class="btn" data-a="convidar">Convidar para a turma</button><p class="suave" style="margin-top:12px">Ou passe o código:</p><p class="codigo">${esc(S.turma.codigo)}</p></div>
-  <div class="sec"><h2>O que rolou</h2>${S.atividades.map(a => `<div class="linha"><div><strong>${a.meu ? "Você" : esc(a.de)}</strong> marcou ${a.habito ? esc(a.habito) : "um hábito privado"}<p>${a.dia === S.hoje ? "Hoje" : a.dia === S.ontem ? "Ontem" : new Date(a.dia + "T12:00").toLocaleDateString("pt-BR")}</p></div>
-    ${a.meu ? (a.forcas ? `<span class="suave" style="flex:none">${a.forcas} ${a.forcas > 1 ? "forças" : "força"}</span>` : "") : `<button class="forca" data-a="forca" data-v="${a.id}" aria-pressed="${a.dei}">Força${a.forcas ? " " + a.forcas : ""}</button>`}</div>`).join("") || `<p class="suave">Quando alguém marcar um hábito, aparece aqui.</p>`}</div>
+  ${secaoTemporada()}
+  <div class="sec"><h2>O que rolou</h2>${S.atividades.map(a => `<div class="${a.foto ? "linha comfoto" : "linha"}"><div><strong>${a.meu ? "Você" : esc(a.de)}</strong> marcou ${a.habito ? esc(a.habito) : "um hábito privado"}<p>${a.dia === S.hoje ? "Hoje" : a.dia === S.ontem ? "Ontem" : new Date(a.dia + "T12:00").toLocaleDateString("pt-BR")}</p></div>
+    ${a.meu ? (a.forcas ? `<span class="suave" style="flex:none">${a.forcas} ${a.forcas > 1 ? "forças" : "força"}</span>` : "") : `<button class="forca" data-a="forca" data-v="${a.id}" aria-pressed="${a.dei}">Força${a.forcas ? " " + a.forcas : ""}</button>`}${a.foto ? `<figure><img src="/api/foto/${a.foto}" loading="lazy" alt="Foto de ${a.meu ? "você" : esc(a.de)}: ${esc(a.habito)}">${a.meu ? `<button class="link" data-a="tirarfoto" data-v="${parseInt(a.foto)}">Tirar foto do ar</button>` : ""}</figure>` : ""}</div>`).join("") || `<p class="suave">Quando alguém marcar um hábito, aparece aqui.</p>`}</div>
   <div class="sec"><h2>Metas da turma</h2>${S.gente.map(g => `<div class="linha"><div><strong>${esc(g.nome)}</strong>, ${ult(g).toLowerCase()}<p>${g.habitos.map(h => `${esc(h.nome)} (${freq(h).toLowerCase()})`).join("; ") || "Sem hábitos ainda"}</p></div>${g.id === S.eu.id ? "" : `<button class="forca" data-a="cutucar" data-v="${g.id}">Cutucar</button>`}</div>`).join("")}</div>
-  <div class="sec"><h2>Prendas do sorteio</h2><p class="suave">Qualquer pessoa da turma pode mexer na lista.</p>${S.opcoes.map(o => `<div class="linha"><div>${esc(o.texto)}</div><button class="link perigo" data-a="tiraropcao" data-v="${o.id}" aria-label="Tirar ${esc(o.texto)}">Tirar</button></div>`).join("")}
-  <form data-f="opcoes" style="margin-top:16px"><label>Nova prenda<input name="texto" required minlength="3" maxlength="80" autocomplete="off"></label><p class="erro" role="alert"></p><button class="btn claro">Adicionar prenda</button></form></div>${conta()}`;
+  ${S.modo === "junto" && S.proxima?.modo !== "competicao" ? "" : `<div class="sec"><h2>Prendas do sorteio</h2><p class="suave">Qualquer pessoa da turma pode mexer na lista.</p>${S.opcoes.map(o => `<div class="linha"><div>${esc(o.texto)}</div><button class="link perigo" data-a="tiraropcao" data-v="${o.id}" aria-label="Tirar ${esc(o.texto)}">Tirar</button></div>`).join("")}
+  <form data-f="opcoes" style="margin-top:16px"><label>Nova prenda<input name="texto" required minlength="3" maxlength="80" autocomplete="off"></label><p class="erro" role="alert"></p><button class="btn claro">Adicionar prenda</button></form></div>`}${conta()}`;
 }
 const conta = () => `<div class="sec"><h2>Sua conta</h2><p class="suave">Usuário: ${esc(S.eu.usuario)}</p><button class="link" data-a="guia" data-v="0">Como funciona</button><br><button class="link" data-a="sair">Sair da conta</button><br>
   ${S.eu.admin ? `<button class="link" data-a="admin">Trocar a senha de alguém</button><br>` : ""}${S.turma ? `<button class="link" data-a="sairturma">Sair da turma</button><br>` : ""}<button class="link perigo" data-a="apagar">Apagar minha conta</button></div>`;
@@ -136,34 +184,63 @@ function janelaNovo() {
 }
 const confirmar = (t, p, a, b) => abrir(`<h2>${t}</h2><p style="margin-bottom:20px">${p}</p><button class="btn" data-a="${a}" style="margin-bottom:10px">${b}</button>${FECHAR}`);
 // ---------- Como funciona ----------
-const GUIA = [
-  ["Escolha seus hábitos", "Pelo menos 3, na frequência que cabe na sua vida.",
-    () => `<div class="g-chips">${[["Tocar violão", 1], ["Meditação", 0], ["Ler um livro", 1], ["Exercício físico", 1], ["Estudar uma língua", 0], ["Ler a Bíblia", 0]].map(([n, on]) => `<span class="${on ? "on" : ""}">${n}</span>`).join("")}</div>`],
-  ["Marque os hábitos com um toque", "Esqueceu? Dá pra marcar ontem.",
-    () => `<div class="g-marca"><div class="escolha"><b>Hoje</b><span>Ontem</span></div><div class="marca" data-on><svg viewBox="0 0 30 24"><path d="M4 13l8 7L26 4"/></svg></div><strong>Tocar violão</strong></div>`],
-  ["Crie novas rotinas COM os seus amigos", "Vendo o seu balão subir!",
-    () => `<div class="pista"><div class="raias">${[[.45, 2], [.86, 0], [.62, 1]].map(([p, c]) => raia(p, balao(...CORES[c], Math.round(p * 100)))).join("")}<div class="chegada"></div></div></div>`],
-  ["Cuidado com a prenda", "O último lugar paga!",
-    () => `<div class="g-prenda">${balao("#80697A", "#fff", "cadeado")}<strong>Mandar um áudio cantando no grupo</strong></div>`]];
-let passo = 0;
+const PASSOS = [
+  ["Escolha seus hábitos", "Pelo menos 3, na frequência que cabe na sua vida.", () => `<svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="24" fill="#FFDDE3"/><path d="M24 14v20M14 24h20" stroke="#D23545" stroke-width="5" stroke-linecap="round"/></svg>`],
+  ["Marque com um toque", "Esqueceu? Dá pra marcar ontem.", () => `<svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="24" fill="#D23545"/><path d="M14 25l7 7 13-15" stroke="#fff" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>`],
+  ["Crie novas rotinas COM os seus amigos", "Vendo o seu balão subir!", () => balao("#F7B733", "#4A1836", "")],
+  ["Cuidado com a prenda", "No Modo Competição, o último lugar paga!", () => balao("#80697A", "#fff", "cadeado")]];
 const chaveGuia = () => "guia-" + S.eu.id;
-function guia(n = 0) {
-  passo = n; try { localStorage.setItem(chaveGuia(), "1"); } catch {}
-  const [t, p, arte] = GUIA[n], fim = n === GUIA.length - 1, faltam = S.habitos.length < S.regras.min;
+function capa() {
+  try { localStorage.setItem(chaveGuia(), "1"); } catch {}
+  janela.className = "guia boasvindas";
+  abrir(`<div class="g-arte" aria-hidden="true"><div class="balao">${balaoDaTurma("TMJ")}</div></div>
+  <h2 tabindex="-1">Boas-vindas ao Tamo Junto!</h2><p>Sabe aquele hábito que você vive adiando? Agora a turma vai junto.</p>
+  <div class="g-pe"><button class="btn" data-a="guia">Começar</button></div>`);
+  janela.querySelector("h2").focus({ preventScroll: true });
+}
+function guia() {
+  const faltam = S.habitos.length < S.regras.min, itens = S.turma && S.modo === "junto" ? PASSOS.slice(0, 3) : PASSOS;
   janela.className = "guia";
-  abrir(`<div class="g-topo"><span class="passos" role="img" aria-label="Passo ${n + 1} de ${GUIA.length}">${GUIA.map((_, i) => `<i class="${i <= n ? "on" : ""}"></i>`).join("")}</span>${fim ? "" : `<button class="link" data-a="fechar">Pular</button>`}</div>
-  <div class="g-arte" aria-hidden="true">${arte()}</div><h2 tabindex="-1">${t}</h2><p>${p}</p>
-  <div class="g-pe">${n ? `<button class="btn claro" data-a="guia" data-v="${n - 1}">Voltar</button>` : ""}<button class="btn" data-a="${fim ? "fimguia" : "guia"}" data-v="${n + 1}">${fim ? (faltam ? "Escolher meus hábitos" : "Bora!") : "Continuar"}</button></div>`);
+  abrir(`<h2 tabindex="-1">Como funciona</h2><ol class="g-lista">${itens.map(([t, p, arte]) => `<li><span class="g-icone" aria-hidden="true">${arte()}</span><div><h3>${t}</h3><p>${p}</p></div></li>`).join("")}</ol>
+  <div class="g-pe"><button class="btn" data-a="fimguia">${faltam ? "Escolher meus hábitos" : "Bora!"}</button></div>`);
   janela.scrollTop = 0; janela.querySelector("h2").focus({ preventScroll: true });
 }
+// ---------- Fotos ----------
+const arquivo = Object.assign(document.createElement("input"), { type: "file", accept: "image/*", hidden: true });
+document.body.append(arquivo);
+let fotoDe = null;
+// Reduz no próprio celular; redesenhar também tira a localização gravada na foto.
+async function reduzir(f) {
+  const url = await new Promise((ok, no) => { const l = new FileReader(); l.onload = () => ok(l.result); l.onerror = no; l.readAsDataURL(f); });
+  const img = new Image(); img.src = url; await img.decode();
+  const k = Math.min(1, 1080 / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+  const x = c.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+  return new Promise((ok, no) => c.toBlob(b => b ? ok(b) : no(), "image/jpeg", .78));
+}
+arquivo.addEventListener("change", async () => {
+  const f = arquivo.files[0], alvo = fotoDe; if (!f || !alvo) return;
+  dizer("Enviando foto…");
+  let menor; try { menor = await reduzir(f); } catch { return dizer("Não consegui ler essa foto. Tente outra."); }
+  try {
+    const r = await fetch(`/api/habitos/${alvo.id}/${alvo.dia}/foto`, { method: "PUT", headers: { "Content-Type": "image/jpeg" }, body: menor });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); return dizer(typeof j.detail === "string" ? j.detail : "A foto não foi enviada. Tente de novo."); }
+  } catch { return dizer("Sem conexão. A foto não foi enviada."); }
+  await carregar(); dizer(S.turma ? "Foto na turma por 7 dias" : "Foto salva por 7 dias");
+});
 let alvoId;
 const acoes = {
   recarregar: carregar, modo() { modo = modo === "criar" ? "entrar" : "criar"; desenhar(); },
-  aba(v) { aba = v; desenhar(); scrollTo(0, 0); carregar(); }, dia(v) { dia = v; desenhar(); }, periodo(v) { periodo = v; desenhar(); },
-  novo: janelaNovo, fechar: () => janela.close(),
+  aba(v) { aba = v; desenhar(); scrollTo(0, 0); carregar(true); }, dia(v) { dia = v; desenhar(); }, periodo(v) { periodo = v; desenhar(); },
+  novo: janelaNovo, modoturma: janelaModo, fechar: () => janela.close(),
   modelo(v, b) { const m = MODELOS[v], f = janela.querySelector("form"); f.nome.value = m[0]; f.minimo.value = m[1]; f.vezes.max = m[3] === "mes" ? 20 : 7; f.vezes.value = m[2]; f.periodo.value = m[3];
     janela.querySelectorAll(".modelos button").forEach(x => x.setAttribute("aria-pressed", x === b)); },
-  async marcar(v, b) { b.disabled = true; const h = S.habitos.find(x => x.id == v);
+  foto(v) { fotoDe = { id: v, dia: S[dia] }; arquivo.value = ""; arquivo.click(); },
+  async tirarfoto(v) { await api("DELETE", "foto/" + v); dizer("Foto apagada"); await carregar(); },
+  desmarcar(v) { janela.close(); return acoes.marcar(v, app.querySelector(`.marca[data-v="${v}"]`), true); },
+  async marcar(v, b, certeza) { const h = S.habitos.find(x => x.id == v);
+    if (h[dia] && h.foto[dia] && certeza !== true) { confirmar(`Desmarcar “${esc(h.nome)}”?`, "A foto desse dia também é apagada.", "desmarcar", "Desmarcar"); janela.querySelector(".btn").dataset.v = v; return; }
+    b.disabled = true;
     try { await api(h[dia] ? "DELETE" : "PUT", `habitos/${v}/${S[dia]}`); } catch (e) { dizer(e.message); }
     await carregar(); const n = S?.habitos.find(x => x.id == v); if (n && n.feitos > h.feitos && n.feitos === n.alvo) dizer(`Meta de ${n.nome} cumprida!`);
     app.querySelector(`.marca[data-v="${v}"]`)?.focus({ preventScroll: true }); },
@@ -173,7 +250,7 @@ const acoes = {
   async convidar() { const link = `${location.origin}/?convite=${S.turma.codigo}`, text = `Bora correr comigo na turma ${S.turma.nome}? Cada um escolhe seus hábitos e a gente se cobra.`;
     if (navigator.share) try { await navigator.share({ text, url: link }); return; } catch (e) { if (e.name === "AbortError") return; }
     try { await navigator.clipboard.writeText(`${text} ${link}`); dizer("Convite copiado"); } catch { dizer("Não deu para copiar. Passe o código da turma."); } },
-  guia(v) { guia(+v || 0); },
+  guia: () => guia(),
   fimguia() { janela.close(); janela.className = ""; aba = "hoje"; desenhar(); scrollTo(0, 0); if (S.habitos.length < S.regras.min) janelaNovo(); },
   verprenda(v) { mostrarPrenda(S.prendas.find(p => p.id == v)); },
   async cumpriu(v) { await api("POST", `prendas/${v}/ok`); dizer("Confirmado"); await carregar(); },
@@ -193,10 +270,12 @@ document.addEventListener("click", async ev => {
   try { await acoes[b.dataset.a](b.dataset.v, b); } catch (e) { if (e.status === 401) carregar(); dizer(e.message); }
 });
 janela.addEventListener("close", () => { if (!janela.open) janela.className = ""; });
-document.addEventListener("change", ev => { if (ev.target.name === "periodo") ev.target.form.vezes.max = ev.target.value === "mes" ? 20 : 7; });
+document.addEventListener("change", ev => {
+  if (ev.target.name === "opcao") { const f = ev.target.form, outro = ev.target.value === "outro"; f.querySelector(".qual").hidden = !outro; f.premio.required = outro; if (outro) f.premio.focus(); } if (ev.target.name === "periodo") ev.target.form.vezes.max = ev.target.value === "mes" ? 20 : 7; });
 document.addEventListener("submit", async ev => {
   ev.preventDefault(); const f = ev.target, rota = f.dataset.f, botao = f.querySelector(".btn"), d = Object.fromEntries(new FormData(f));
   if (rota === "habitos") { d.vezes = +d.vezes; d.privado = f.privado.checked; }
+  if ("opcao" in d) { if (d.opcao !== "outro") d.premio = d.opcao; delete d.opcao; }
   botao.disabled = true; f.querySelector(".erro").textContent = "";
   try {
     await api("POST", rota, d);
@@ -204,10 +283,10 @@ document.addEventListener("submit", async ev => {
     if (janela.open) janela.close();
     if (rota === "conta/apagar") { S = null; modo = "criar"; aba = "hoje"; }
     if (rota.startsWith("turma")) aba = "turma";
-    if (rota === "habitos") dizer("Hábito adicionado"); if (rota === "opcoes") dizer("Prenda adicionada"); if (rota === "admin/senha") dizer("Senha trocada");
+    if (rota === "habitos") dizer("Hábito adicionado"); if (rota === "temporada") dizer("Temporada salva"); if (rota === "opcoes") dizer("Prenda adicionada"); if (rota === "admin/senha") dizer("Senha trocada");
     await carregar();
   } catch (e) { f.querySelector(".erro").textContent = e.message; botao.disabled = false; }
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && S && !janela.open) carregar(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && S && !janela.open) carregar(true); });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 carregar();

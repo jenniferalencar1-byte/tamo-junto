@@ -21,7 +21,7 @@ Cada um com sua meta, todo mundo junto.
 
 ## Mudar as regras
 
-No começo do `app.py` ficam o mínimo de hábitos, a meta da turma, os 80% que livram da prenda, a hora em que a semana fecha e a lista inicial de prendas. Salvou no GitHub, o Railway publica de novo.
+No começo do `app.py` ficam o mínimo de hábitos, a meta da turma, a duração da temporada, os 80% que livram da prenda, a hora em que a semana fecha e a lista inicial de prendas. Salvou no GitHub, o Railway publica de novo.
 
 ## Rodar no computador
 
